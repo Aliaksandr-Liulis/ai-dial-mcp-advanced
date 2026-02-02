@@ -1,148 +1,154 @@
 import json
-import uuid
+import os
 from typing import Optional, Any
 import aiohttp
 
 
 MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
 
+
+def _ssl_verify_from_env() -> bool:
+    """False if MCP_SSL_VERIFY is 'false', '0' or 'no' (для корпоративного прокси/SSL)."""
+    v = os.getenv("MCP_SSL_VERIFY", "true").strip().lower()
+    return v not in ("false", "0", "no")
+
+
 class CustomMCPClient:
     """Pure Python MCP client without external MCP libraries"""
 
-    def __init__(self, mcp_server_url: str) -> None:
+    def __init__(self, mcp_server_url: str, ssl_verify: Optional[bool] = None) -> None:
         self.server_url = mcp_server_url
         self.session_id: Optional[str] = None
         self.http_session: Optional[aiohttp.ClientSession] = None
+        self.ssl_verify = ssl_verify if ssl_verify is not None else _ssl_verify_from_env()
 
     @classmethod
-    async def create(cls, mcp_server_url: str) -> 'CustomMCPClient':
+    async def create(
+        cls, mcp_server_url: str, ssl_verify: Optional[bool] = None
+    ) -> "CustomMCPClient":
         """Async factory method to create and connect CustomMCPClient"""
-        instance = cls(mcp_server_url)
+        instance = cls(mcp_server_url, ssl_verify=ssl_verify)
         await instance.connect()
         return instance
 
     async def _send_request(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Send JSON-RPC request to MCP server"""
-        #TODO:
-        # 1. Check session is present
-        # 2. Prepare request body and don't forget to add parameters there if they are present. Sample of request body see in Postman collection
-        # 3. Prepare headers dict. Remember that according to protocol MCP Server Accept application/json and text/event-stream
-        # 4. Add session ID header for non-initialize requests (notify, discovery, operation):
-        # 5. Make POST request using `self.http_session.post()` as `response` with:
-        #       - url: self.server_url
-        #       - json: request_data
-        #       - headers: headers
-        #    And:
-        #       - If `not self.session_id` and `response.headers.get(MCP_SESSION_ID_HEADER)` exists, set `self.session_id = response.headers[MCP_SESSION_ID_HEADER]`
-        #       - If `response.status == 202`, return empty dict `{}` (successful notification)
-        #       - Get `content-type` from response headers
-        #       - If `'text/event-stream' in content_type.lower()`:
-        #           - call `await self._parse_sse_response_streaming(response)` and assign to `response_data`
-        #         Otherwise call `await response.json()` and assign to `response_data`
-        #       - If "error" in `response_data`, extract `error = response_data["error"]` and raise RuntimeError(f"MCP Error {error['code']}: {error['message']}")
-        #       - Return `response_data`
-        raise NotImplementedError()
+        if self.http_session is None:
+            raise RuntimeError("HTTP session not initialized")
+
+        request_data: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+        }
+        if params is not None:
+            request_data["params"] = params
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id and method != "initialize":
+            headers[MCP_SESSION_ID_HEADER] = self.session_id
+
+        async with self.http_session.post(
+            self.server_url, json=request_data, headers=headers
+        ) as resp:
+            if not self.session_id and resp.headers.get(MCP_SESSION_ID_HEADER):
+                self.session_id = resp.headers[MCP_SESSION_ID_HEADER]
+
+            if resp.status == 202:
+                return {}
+
+            content_type = resp.headers.get("Content-Type", "")
+            if "text/event-stream" in content_type.lower():
+                response_data = await self._parse_sse_response_streaming(resp)
+            else:
+                response_data = await resp.json()
+
+        if "error" in response_data:
+            error = response_data["error"]
+            raise RuntimeError(f"MCP Error {error['code']}: {error['message']}")
+        return response_data
 
 
     async def _parse_sse_response_streaming(self, response: aiohttp.ClientResponse) -> dict[str, Any]:
         """Parse Server-Sent Events response with streaming"""
-        #TODO:
-        # Response stream sample:
-        # data: {
-        #     "jsonrpc": "2.0",
-        #     "id": 1,
-        #     "result": {
-        #         "content": [
-        #             {
-        #                 "type": "text",
-        #                 "text": "some tool call result"
-        #             }
-        #         ]
-        #     }
-        # }
-        # data: [DONE]
-        # ---
-        # 1. Make async loop from the `response.content`
-        #       - create `line_str` from `line.decode('utf-8').strip()`
-        #       - if line is not present or starts with ':' skip iteration (with continue)
-        #       - if line starts with 'data: ' then:
-        #           - extract data part: `data_part = line[6:]` (remove 'data: ' prefix)
-        #           - If `data_part != '[DONE]'`, then `return json.loads(data_part)` (we just need first chunk since MCP tool returns response with 1 chunk)
-        # 2. raise RuntimeError("No valid data found in SSE response")
-
-        raise NotImplementedError()
+        async for line in response.content:
+            line_str = line.decode("utf-8").strip()
+            if not line_str or line_str.startswith(":"):
+                continue
+            if line_str.startswith("data: "):
+                data_part = line_str[6:]
+                if data_part != "[DONE]":
+                    return json.loads(data_part)
+        raise RuntimeError("No valid data found in SSE response")
 
     async def connect(self) -> None:
         """Connect to MCP server and initialize session"""
-        #TODO:
-        # 1. Set up aiohttp.ClientTimeout with `total=30, connect=10`
-        # 2. Set up aiohttp.TCPConnector with `limit=100, limit_per_host=10`
-        # 2. Set up  HTTP session: aiohttp.ClientSession with `timeout=timeout, connector=connector`
-        # 3. Try-except block:
-        #       - Create `init_params` dictionary with:
-        #           - "protocolVersion": "2024-11-05"
-        #           - "capabilities": {"tools": {}}
-        #           - "clientInfo": {"name": "my-custom-mcp-client", "version": "1.0.0"}
-        #       - Call `await self._send_request("initialize", init_params)` and save result into variable (to print later capabilities of MCP Server)
-        #       - Call `await self._send_notification("notifications/initialized")`
-        #       - Print capabilities (from init request)
-        # 4. Catch Exception as `e` and raise RuntimeError(f"Failed to connect to MCP server: {e}")
-        raise NotImplementedError()
+        timeout = aiohttp.ClientTimeout(total=30, connect=10)
+        connector = aiohttp.TCPConnector(
+            limit=100, limit_per_host=10, ssl=self.ssl_verify
+        )
+        self.http_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+        try:
+            init_params = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "clientInfo": {"name": "my-custom-mcp-client", "version": "1.0.0"},
+            }
+            init_result = await self._send_request("initialize", init_params)
+            await self._send_notification("notifications/initialized")
+            print(init_result)
+        except Exception as e:
+            raise RuntimeError(f"Failed to connect to MCP server: {e}") from e
 
     async def _send_notification(self, method: str) -> None:
         """Send notification (no response expected)"""
-        #TODO:
-        # 1. Check if `self.http_session` is None, raise RuntimeError("HTTP session not initialized")
-        # 2. Create `request_data` dictionary with:
-        #       - "jsonrpc": "2.0"
-        #       - "method": method
-        # 3. Create `headers` dictionary with:
-        #       - "Content-Type": "application/json"
-        #       - "Accept": "application/json, text/event-stream" (Pay attention that it required both!)
-        # 4. If `self.session_id` exists, add `headers[MCP_SESSION_ID_HEADER] = self.session_id`
-        # 5. Make async POST request using `self.http_session.post()` as `response` with:
-        #       - url: self.server_url
-        #       - json: request_data
-        #       - headers: headers
-        #    If MCP_SESSION_ID_HEADER exists in `response.headers`, set `self.session_id = response.headers[MCP_SESSION_ID_HEADER]` and print session ID
-        raise NotImplementedError()
+        if self.http_session is None:
+            raise RuntimeError("HTTP session not initialized")
+        request_data = {"jsonrpc": "2.0", "method": method}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id:
+            headers[MCP_SESSION_ID_HEADER] = self.session_id
+        async with self.http_session.post(
+            self.server_url, json=request_data, headers=headers
+        ) as resp:
+            if MCP_SESSION_ID_HEADER in resp.headers:
+                self.session_id = resp.headers[MCP_SESSION_ID_HEADER]
+                print(f"Session ID: {self.session_id}")
 
     async def get_tools(self) -> list[dict[str, Any]]:
         """Get available tools from MCP server"""
-        #TODO:
-        # 1. Check if session is present
-        # 2. Send request with method `tools/list`
-        # 3. Extract tools from response. See response sample in postman
-        # 4. Return list with dicts with tool schemas. It should be provided according to DIAL specification
-        # https://dialx.ai/dial_api#operation/sendChatCompletionRequest (request -> tools)
-        raise NotImplementedError()
+        if not self.session_id:
+            raise RuntimeError("MCP client not connected. Call connect() first.")
+        response = await self._send_request("tools/list")
+        tools_raw = response.get("result", {}).get("tools", [])
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("inputSchema", {"type": "object", "properties": {}}),
+                },
+            }
+            for t in tools_raw
+        ]
 
     async def call_tool(self, tool_name: str, tool_args: dict[str, Any]) -> Any:
         """Call a specific tool on the MCP server"""
-        #TODO:
-        # 1. Check if `self.http_session` is None, raise RuntimeError("MCP client not connected. Call connect() first.") if so
-        # 2. print(f"    Calling `{tool_name}` with {tool_args}")
-        # 3. Create `params` dictionary with:
-        #       - "name": tool_name
-        #       - "arguments": tool_args
-        # 4. Call `await self._send_request("tools/call", params)` and assign to `response`
-        #       response sample:
-        #       {
-        #           "jsonrpc": "2.0",
-        #           "id": 1,
-        #           "result": {
-        #               "content": [
-        #                   {
-        #                       "type": "text",
-        #                       "text": "some tool call result"
-        #                   }
-        #                ]
-        #           }
-        #       }
-        # 5. Extract content using walrus operator: `if content:= response["result"].get("content", [])`
-        # 6. Extract first item using walrus operator: `if item := content[0]`
-        # 7. Extract text result: `text_result = item.get("text", "")`
-        # 8. print(f"    ⚙️: {text_result}\n")
-        # 9. Return `text_result`
-        # 10. If no content found, return "Unexpected error occurred!"
-        raise NotImplementedError()
+        if self.http_session is None:
+            raise RuntimeError("MCP client not connected. Call connect() first.")
+        print(f"    Calling `{tool_name}` with {tool_args}")
+        params = {"name": tool_name, "arguments": tool_args}
+        response = await self._send_request("tools/call", params)
+        if content := response.get("result", {}).get("content", []):
+            if item := content[0]:
+                text_result = item.get("text", "")
+                print(f"    ⚙️: {text_result}\n")
+                return text_result
+        return "Unexpected error occurred!"
